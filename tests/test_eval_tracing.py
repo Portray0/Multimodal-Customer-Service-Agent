@@ -43,7 +43,19 @@ class EvalTracingTests(unittest.TestCase):
 
             with open(trace_path, "r", encoding="utf-8") as f:
                 rows = [json.loads(line) for line in f if line.strip()]
+            with open(
+                os.path.join(tmp, "traces_summary.json"),
+                "r",
+                encoding="utf-8",
+            ) as f:
+                summary = json.load(f)
 
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["id"], "1")
         self.assertEqual(rows[0]["trace"]["route_decision"]["route"], "manual_rag")
+        self.assertEqual(summary["total_questions"], 1)
+        self.assertEqual(summary["route_counts"], {"manual_rag": 1})
+        self.assertEqual(summary["status_counts"], {"completed": 1})
+        self.assertEqual(summary["answers_with_images"], 1)
+        self.assertEqual(summary["failed_questions"], 0)
+        self.assertIn("average_elapsed_seconds", summary)

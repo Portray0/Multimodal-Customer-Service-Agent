@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 import time
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from langchain_core.documents import Document
 
@@ -26,9 +26,70 @@ class AgentStatus(str, Enum):
 
 
 @dataclass
+class AgentInput:
+    request_id: str
+    question: str
+    original_question: str
+    image_path: Optional[str] = None
+    image_description: str = ""
+    language: str = ""
+    detected_sources: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "request_id": self.request_id,
+            "question": self.question,
+            "original_question": self.original_question,
+            "image_path": self.image_path,
+            "image_description": self.image_description,
+            "language": self.language,
+            "detected_sources": self.detected_sources,
+        }
+
+
+@dataclass
+class ToolResult:
+    ok: bool
+    output: Any = None
+    error: str = ""
+    metadata: dict = field(default_factory=dict)
+    retryable: bool = False
+
+    def to_dict(self) -> dict:
+        return {
+            "ok": self.ok,
+            "output": self.output,
+            "error": self.error,
+            "metadata": self.metadata,
+            "retryable": self.retryable,
+        }
+
+
+@dataclass
+class ContextBundle:
+    documents: List[Document] = field(default_factory=list)
+    selected_doc_ids: List[str] = field(default_factory=list)
+    dropped_doc_ids: List[str] = field(default_factory=list)
+    image_ids: List[str] = field(default_factory=list)
+    selection_reasons: List[str] = field(default_factory=list)
+    context_text: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "documents": [document_to_trace_dict(doc) for doc in self.documents],
+            "selected_doc_ids": self.selected_doc_ids,
+            "dropped_doc_ids": self.dropped_doc_ids,
+            "image_ids": self.image_ids,
+            "selection_reasons": self.selection_reasons,
+            "context_text_preview": _preview(self.context_text, limit=500),
+        }
+
+
+@dataclass
 class AgentState:
     request_id: str
     original_question: str
+    agent_input: Optional[AgentInput] = None
     current_query: str = ""
     image_path: Optional[str] = None
     image_description: str = ""
@@ -39,6 +100,7 @@ class AgentState:
     raw_docs: List[Document] = field(default_factory=list)
     selected_docs: List[Document] = field(default_factory=list)
     image_caption_docs: List[Document] = field(default_factory=list)
+    context_bundle: Optional[ContextBundle] = None
     context: str = ""
     draft_answers: List[str] = field(default_factory=list)
     merged_answer: str = ""
@@ -65,6 +127,11 @@ class AgentTrace:
         return {
             "request_id": state.request_id,
             "question": state.original_question,
+            "agent_input": (
+                state.agent_input.to_dict()
+                if state.agent_input is not None
+                else None
+            ),
             "current_query": state.current_query,
             "image_path": state.image_path,
             "image_description": state.image_description,
@@ -83,6 +150,11 @@ class AgentTrace:
             "image_caption_docs": [
                 document_to_trace_dict(doc) for doc in state.image_caption_docs
             ],
+            "context_bundle": (
+                state.context_bundle.to_dict()
+                if state.context_bundle is not None
+                else None
+            ),
             "grounding_result": state.grounding_result,
             "final_answer": state.final_answer,
             "text_with_pic": state.text_with_pic,

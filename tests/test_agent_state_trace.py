@@ -4,7 +4,15 @@ from langchain_core.documents import Document
 
 from src.agent.agent import CustomerServiceAgent
 from src.agent.routing import AgentRoute, RouteDecision
-from src.agent.state import AgentState, AgentStatus, AgentTrace, document_to_trace_dict
+from src.agent.state import (
+    AgentInput,
+    AgentState,
+    AgentStatus,
+    AgentTrace,
+    ContextBundle,
+    ToolResult,
+    document_to_trace_dict,
+)
 
 
 class AgentStateTraceTests(unittest.TestCase):
@@ -33,6 +41,21 @@ class AgentStateTraceTests(unittest.TestCase):
         state = AgentState(
             request_id="req-1",
             original_question="怎么退款？",
+            agent_input=AgentInput(
+                request_id="req-1",
+                question="怎么退款？",
+                original_question="怎么退款？",
+                language="zh",
+                detected_sources=[],
+            ),
+            context_bundle=ContextBundle(
+                documents=[],
+                selected_doc_ids=[],
+                dropped_doc_ids=[],
+                image_ids=[],
+                selection_reasons=["customer_service_route"],
+                context_text="",
+            ),
             route_decision=RouteDecision(
                 AgentRoute.CUSTOMER_SERVICE,
                 "generic_customer_service",
@@ -50,6 +73,47 @@ class AgentStateTraceTests(unittest.TestCase):
         self.assertEqual(trace["route_decision"]["route"], "customer_service")
         self.assertEqual(trace["final_answer"], "可以为您处理退款申请。")
         self.assertEqual(trace["status"], "completed")
+        self.assertEqual(trace["agent_input"]["language"], "zh")
+        self.assertEqual(
+            trace["context_bundle"]["selection_reasons"],
+            ["customer_service_route"],
+        )
+
+    def test_framework_objects_are_serializable(self):
+        doc = Document(
+            page_content="manual text [IMG:abc]",
+            metadata={"source": "manual.txt", "chunk_id": 3, "related_images": ["abc"]},
+        )
+        agent_input = AgentInput(
+            request_id="req-2",
+            question="question with image",
+            original_question="question",
+            image_path="image.png",
+            image_description="image desc",
+            language="en",
+            detected_sources=["manual.txt"],
+        )
+        bundle = ContextBundle(
+            documents=[doc],
+            selected_doc_ids=["manual.txt:3"],
+            dropped_doc_ids=["manual.txt:4"],
+            image_ids=["abc"],
+            selection_reasons=["score_above_threshold"],
+            context_text="manual text [IMG:abc]",
+        )
+        result = ToolResult(
+            ok=False,
+            output=None,
+            error="timeout",
+            metadata={"tool": "retriever"},
+            retryable=True,
+        )
+
+        self.assertEqual(agent_input.to_dict()["image_description"], "image desc")
+        self.assertEqual(bundle.to_dict()["documents"][0]["chunk_id"], 3)
+        self.assertEqual(bundle.to_dict()["image_ids"], ["abc"])
+        self.assertEqual(result.to_dict()["error"], "timeout")
+        self.assertTrue(result.to_dict()["retryable"])
 
 
 class LightweightTraceAgent(CustomerServiceAgent):
@@ -86,3 +150,6 @@ class AgentAnswerTraceApiTests(unittest.TestCase):
         self.assertEqual(trace["question"], "hello")
         self.assertEqual(trace["route_decision"]["route"], "customer_service")
         self.assertEqual(trace["status"], "completed")
+        self.assertEqual(trace["agent_input"]["question"], "hello")
+        self.assertEqual(trace["agent_input"]["language"], "en")
+        self.assertIsNotNone(trace["context_bundle"])

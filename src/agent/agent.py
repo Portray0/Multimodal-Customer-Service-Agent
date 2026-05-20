@@ -32,6 +32,7 @@ from src.agent.routing import (
     should_use_customer_service_directly,
 )
 from src.agent.state import AgentState, AgentStatus, AgentTrace
+from src.agent.state import AgentInput, ContextBundle
 from src.answer_refinement import should_refine_answer
 from src.embeddings import build_huggingface_embeddings
 from src.indexing.build_image_index import load_image_vector_store
@@ -306,13 +307,48 @@ class CustomerServiceAgent:
             state.text_with_pic = text_with_pic
             state.image_ids = image_ids
             state.final_answer = state.final_answer or text_with_pic
+            self._ensure_trace_framework_fields(state)
         except Exception as exc:
             state.status = AgentStatus.FAILED
             state.errors.append(str(exc))
+            self._ensure_trace_framework_fields(state)
             state.elapsed_seconds = round(time.time() - state.started_at, 3)
             raise
         state.elapsed_seconds = round(time.time() - state.started_at, 3)
         return text_with_pic, image_ids, AgentTrace.from_state(state).to_dict()
+
+    def _ensure_trace_framework_fields(self, state: AgentState) -> None:
+        if state.agent_input is None:
+            question = state.current_query or state.original_question
+            language = state.language or self._infer_trace_language(question)
+            state.agent_input = AgentInput(
+                request_id=state.request_id,
+                question=question,
+                original_question=state.original_question,
+                image_path=state.image_path,
+                image_description=state.image_description,
+                language=language,
+                detected_sources=list(required_source_substrings(question)),
+            )
+        if state.context_bundle is None:
+            state.context_bundle = ContextBundle(
+                documents=state.selected_docs,
+                selected_doc_ids=[
+                    self._trace_doc_id(doc) for doc in state.selected_docs
+                ],
+                dropped_doc_ids=[],
+                image_ids=state.image_ids,
+                selection_reasons=[],
+                context_text=state.context,
+            )
+
+    @staticmethod
+    def _infer_trace_language(text: str) -> str:
+        if is_mainly_english_query(text or ""):
+            return "en"
+        has_ascii_letter = any(c.isalpha() and ord(c) < 128 for c in text or "")
+        has_cjk = any("\u4e00" <= c <= "\u9fff" for c in text or "")
+        return "en" if has_ascii_letter and not has_cjk else "zh"
 
     def _answer_internal(
         self,
@@ -325,6 +361,15 @@ class CustomerServiceAgent:
         query = build_multimodal_query(question, image_path, self.multimodal_llm)
         state.current_query = query
         state.language = "en" if is_mainly_english_query(question or "") else "zh"
+        state.agent_input = AgentInput(
+            request_id=state.request_id,
+            question=query,
+            original_question=question,
+            image_path=image_path,
+            image_description="",
+            language=state.language,
+            detected_sources=list(required_source_substrings(query)),
+        )
         state.status = AgentStatus.INPUT_UNDERSTOOD
         state.route_decision = decide_route(
             query,
@@ -341,6 +386,14 @@ class CustomerServiceAgent:
             state.final_answer = fallback_answer
             state.text_with_pic = text_with_pic
             state.image_ids = image_ids
+            state.context_bundle = ContextBundle(
+                documents=[],
+                selected_doc_ids=[],
+                dropped_doc_ids=[],
+                image_ids=image_ids,
+                selection_reasons=["customer_service_route"],
+                context_text="",
+            )
             return text_with_pic, image_ids
 
         if enable_cot:
@@ -459,6 +512,14 @@ class CustomerServiceAgent:
             context = format_docs(docs)
             if state is not None:
                 state.context = context
+                state.context_bundle = ContextBundle(
+                    documents=docs,
+                    selected_doc_ids=[self._trace_doc_id(doc) for doc in docs],
+                    dropped_doc_ids=[],
+                    image_ids=self._image_ids_from_docs(docs),
+                    selection_reasons=["rag_context_selected"],
+                    context_text=context,
+                )
 
             if not context.strip():
                 sub_answers.append(
@@ -501,6 +562,27 @@ class CustomerServiceAgent:
             if state is not None:
                 state.draft_answers.append(response)
         return sub_answers
+
+    @staticmethod
+    def _trace_doc_id(doc: Document) -> str:
+        meta = doc.metadata or {}
+        source = meta.get("source") or meta.get("doc_type") or "document"
+        chunk_id = meta.get("chunk_id")
+        if chunk_id is None:
+            chunk_id = meta.get("image_id")
+        return f"{source}:{chunk_id}" if chunk_id is not None else str(source)
+
+    @staticmethod
+    def _image_ids_from_docs(docs: List[Document]) -> List[str]:
+        seen = set()
+        image_ids: List[str] = []
+        for doc in docs:
+            for image_id in (doc.metadata or {}).get("related_images", []):
+                if image_id in seen:
+                    continue
+                image_ids.append(image_id)
+                seen.add(image_id)
+        return image_ids
 
     def _retrieve_image_caption_docs(
         self,

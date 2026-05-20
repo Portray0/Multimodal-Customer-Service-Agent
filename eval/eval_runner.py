@@ -138,6 +138,45 @@ def resolve_output_paths(
     return output_path, submission_path
 
 
+def _trace_summary_path(trace_output_path: str) -> str:
+    path = Path(trace_output_path)
+    return str(path.with_name(f"{path.stem}_summary.json"))
+
+
+def _build_trace_summary(trace_rows: List[Dict], results: List[Dict]) -> Dict:
+    route_counts: Dict[str, int] = {}
+    status_counts: Dict[str, int] = {}
+    failed_questions = 0
+    answers_with_images = 0
+    total_elapsed = 0.0
+
+    for trace_row, result in zip(trace_rows, results):
+        trace = trace_row.get("trace") or {}
+        route_decision = trace.get("route_decision") or {}
+        route = route_decision.get("route") or "unknown"
+        status = trace.get("status") or "unknown"
+
+        route_counts[route] = route_counts.get(route, 0) + 1
+        status_counts[status] = status_counts.get(status, 0) + 1
+
+        if status == "failed" or trace.get("errors"):
+            failed_questions += 1
+        if result.get("image_ids"):
+            answers_with_images += 1
+        total_elapsed += float(result.get("elapsed_seconds") or 0.0)
+
+    total_questions = len(results)
+    average_elapsed = round(total_elapsed / total_questions, 3) if total_questions else 0.0
+    return {
+        "total_questions": total_questions,
+        "route_counts": route_counts,
+        "status_counts": status_counts,
+        "answers_with_images": answers_with_images,
+        "failed_questions": failed_questions,
+        "average_elapsed_seconds": average_elapsed,
+    }
+
+
 def run_evaluation(
     agent: CustomerServiceAgent,
     questions: List[Dict],
@@ -151,6 +190,7 @@ def run_evaluation(
     """批量运行 Agent 回答，逐条保存结果"""
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     results = []
+    trace_rows = []
     trace_file = None
 
     try:
@@ -220,12 +260,10 @@ def run_evaluation(
                 f.write(json.dumps(result, ensure_ascii=False) + "\n")
                 f.flush()
                 if trace_file is not None:
+                    trace_row = {"id": qid, "trace": trace}
+                    trace_rows.append(trace_row)
                     trace_file.write(
-                        json.dumps(
-                            {"id": qid, "trace": trace},
-                            ensure_ascii=False,
-                        )
-                        + "\n"
+                        json.dumps(trace_row, ensure_ascii=False) + "\n"
                     )
                     trace_file.flush()
 
@@ -236,6 +274,11 @@ def run_evaluation(
     finally:
         if trace_file is not None:
             trace_file.close()
+
+    if trace_output_path:
+        summary = _build_trace_summary(trace_rows, results)
+        with open(_trace_summary_path(trace_output_path), "w", encoding="utf-8") as f:
+            json.dump(summary, f, ensure_ascii=False, indent=2)
 
     print(f"\n全部完成！结果保存到 {output_path}")
     return results
