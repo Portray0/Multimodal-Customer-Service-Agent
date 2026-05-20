@@ -6,6 +6,8 @@
 import json
 import os
 import re
+import time
+import uuid
 import yaml
 from typing import List, Optional, Tuple
 
@@ -13,8 +15,6 @@ from langchain.chat_models import init_chat_model
 from langchain_core.documents import Document
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
-from langchain_huggingface import HuggingFaceEmbeddings
-
 from src.utils import format_docs, postprocess_answer, log_retrieved_docs
 from src.retrieval.text_retriever import build_text_retriever
 from src.retrieval.manual_source_rules import (
@@ -26,6 +26,15 @@ from src.retrieval.multimodal_retriever import MultimodalRetriever
 from src.agent.chain_of_thought import decompose_question, merge_answers
 from src.agent.hallucination import check_grounding, LOW_CONFIDENCE_DISCLAIMER
 from src.agent.multimodal_input import build_multimodal_query
+from src.agent.routing import (
+    AgentRoute,
+    decide_route,
+    should_use_customer_service_directly,
+)
+from src.agent.state import AgentState, AgentStatus, AgentTrace
+from src.answer_refinement import should_refine_answer
+from src.embeddings import build_huggingface_embeddings
+from src.indexing.build_image_index import load_image_vector_store
 from src.vector_store import load_vector_store
 
 
@@ -63,6 +72,25 @@ class CustomerServiceAgent:
     )
 
     GENERIC_CUSTOMER_SERVICE_PATTERNS = (
+        r"质量问题",
+        r"客服.*没人管",
+        r"联系客服",
+        r"纸质版说明书",
+        r"电子版.*说明书",
+        r"智能客服",
+        r"解答不了",
+        r"售后保障卡",
+        r"以旧换新",
+        r"上门安装",
+        r"终身维修",
+        r"试用",
+        r"试用期间",
+        r"延长试用",
+        r"质保期",
+        r"保修期内",
+        r"更换配件",
+        r"配件费",
+        r"维修人员",
         r"退款",
         r"退货",
         r"换货",
@@ -101,9 +129,7 @@ class CustomerServiceAgent:
 
         self.llm = self._init_llm(config["llm"])
         self.multimodal_llm = self._init_llm(config.get("multimodal_llm", config["llm"]))
-        self.embeddings = HuggingFaceEmbeddings(
-            model_name=config["embeddings"]["model_name"]
-        )
+        self.embeddings = build_huggingface_embeddings(config["embeddings"])
         self.vector_store = load_vector_store(
             self.embeddings,
             config["vector_store"],
@@ -148,6 +174,19 @@ class CustomerServiceAgent:
         self.multimodal_retriever = MultimodalRetriever(
             text_retriever=self.text_retriever,
         )
+        self.image_caption_store = None
+        self.image_caption_top_k = 0
+        image_caption_cfg = config.get("image_captions") or {}
+        if image_caption_cfg.get("enabled", False):
+            index_path = os.path.expandvars(str(image_caption_cfg.get("index_path", "")))
+            self.image_caption_top_k = int(image_caption_cfg.get("top_k", 4))
+            if index_path and os.path.exists(index_path):
+                self.image_caption_store = load_image_vector_store(
+                    self.embeddings,
+                    index_path,
+                )
+            else:
+                print(f"图片 caption 索引未找到，跳过图片检索: {index_path}")
 
         self.rag_prompt = ChatPromptTemplate.from_template(
             prompts["rag_prompt"]
@@ -159,6 +198,15 @@ class CustomerServiceAgent:
         self.customer_service_fallback_prompt = ChatPromptTemplate.from_template(
             fallback_prompt
         )
+        refine_prompt = prompts.get("answer_refine_prompt") or (
+            "You are editing a product-manual answer draft into a concise final answer.\n"
+            "Use only facts already present in the draft answer. Do not add new facts.\n"
+            "Preserve every [IMG:xxx] marker exactly and keep the order unchanged.\n"
+            "Remove internal headings, source labels, duplicates, and irrelevant boilerplate.\n"
+            "Answer in the same language as the user question, as one natural paragraph.\n\n"
+            "User question:\n{question}\n\nDraft answer:\n{answer}\n\nFinal answer:"
+        )
+        self.answer_refine_prompt = ChatPromptTemplate.from_template(refine_prompt)
         self.decompose_prompt_tpl = prompts.get("decompose_prompt")
         self.merge_prompt_tpl = prompts.get("merge_prompt")
         rw_tpl = prompts.get("retrieval_query_rewrite_prompt")
@@ -222,13 +270,77 @@ class CustomerServiceAgent:
         核心问答接口。
         返回: (含<PIC>的回答文本, 图片ID列表)
         """
-        query = build_multimodal_query(question, image_path, self.multimodal_llm)
+        text_with_pic, image_ids, _trace = self.answer_with_trace(
+            question=question,
+            image_path=image_path,
+            enable_cot=enable_cot,
+            enable_hallucination_check=enable_hallucination_check,
+        )
+        return text_with_pic, image_ids
 
-        if self._should_use_customer_service_directly(
-            query
-        ) and self._may_use_customer_service_llm(question):
+    def answer_with_trace(
+        self,
+        question: str,
+        image_path: Optional[str] = None,
+        enable_cot: bool = False,
+        enable_hallucination_check: bool = False,
+    ) -> Tuple[str, List[str], dict]:
+        """
+        核心问答接口的可观测版本。
+        返回: (含<PIC>的回答文本, 图片ID列表, trace字典)
+        """
+        state = AgentState(
+            request_id=str(uuid.uuid4()),
+            original_question=question,
+            image_path=image_path,
+        )
+        try:
+            text_with_pic, image_ids = self._answer_internal(
+                question,
+                image_path,
+                enable_cot,
+                enable_hallucination_check,
+                state,
+            )
+            state.status = AgentStatus.COMPLETED
+            state.text_with_pic = text_with_pic
+            state.image_ids = image_ids
+            state.final_answer = state.final_answer or text_with_pic
+        except Exception as exc:
+            state.status = AgentStatus.FAILED
+            state.errors.append(str(exc))
+            state.elapsed_seconds = round(time.time() - state.started_at, 3)
+            raise
+        state.elapsed_seconds = round(time.time() - state.started_at, 3)
+        return text_with_pic, image_ids, AgentTrace.from_state(state).to_dict()
+
+    def _answer_internal(
+        self,
+        question: str,
+        image_path: Optional[str],
+        enable_cot: bool,
+        enable_hallucination_check: bool,
+        state: AgentState,
+    ) -> Tuple[str, List[str]]:
+        query = build_multimodal_query(question, image_path, self.multimodal_llm)
+        state.current_query = query
+        state.language = "en" if is_mainly_english_query(question or "") else "zh"
+        state.status = AgentStatus.INPUT_UNDERSTOOD
+        state.route_decision = decide_route(
+            query,
+            enable_cot=enable_cot,
+            english_rag_only_no_customer_service_llm=(
+                self.english_rag_only_no_customer_service_llm
+            ),
+        )
+        state.status = AgentStatus.ROUTED
+
+        if state.route_decision.route == AgentRoute.CUSTOMER_SERVICE:
             fallback_answer = self._fallback_customer_service_answer(question)
             text_with_pic, image_ids = postprocess_answer(fallback_answer)
+            state.final_answer = fallback_answer
+            state.text_with_pic = text_with_pic
+            state.image_ids = image_ids
             return text_with_pic, image_ids
 
         if enable_cot:
@@ -237,14 +349,16 @@ class CustomerServiceAgent:
             )
         else:
             sub_questions = [query]
+        state.sub_questions = sub_questions
 
         sub_answers = self._collect_sub_answers(
-            question, sub_questions, enable_hallucination_check
+            question, sub_questions, enable_hallucination_check, state=state
         )
         raw_answer = merge_answers(
             question, sub_answers, self.llm,
             prompt_template=self.merge_prompt_tpl,
         )
+        state.merged_answer = raw_answer
 
         if (
             is_mainly_english_query(question)
@@ -258,6 +372,7 @@ class CustomerServiceAgent:
                     [query],
                     enable_hallucination_check,
                     retrieval_queries=[rewritten],
+                    state=state,
                 )
                 raw_answer = merge_answers(
                     question,
@@ -265,9 +380,32 @@ class CustomerServiceAgent:
                     self.llm,
                     prompt_template=self.merge_prompt_tpl,
                 )
+                state.merged_answer = raw_answer
 
+        raw_answer = self._refine_answer_if_needed(question, raw_answer)
         text_with_pic, image_ids = postprocess_answer(raw_answer)
+        state.final_answer = raw_answer
+        state.text_with_pic = text_with_pic
+        state.image_ids = image_ids
         return text_with_pic, image_ids
+
+    def _refine_answer_if_needed(self, question: str, answer: str) -> str:
+        """对过长或标题化的说明书草稿做一次保守润色。"""
+        if not should_refine_answer(answer):
+            return answer
+        try:
+            refined = (
+                self.answer_refine_prompt
+                | self.llm
+                | StrOutputParser()
+            ).invoke({
+                "question": question,
+                "answer": answer,
+            }).strip()
+        except Exception as e:
+            print(f"答案二次润色失败，保留原答案: {e}")
+            return answer
+        return refined or answer
 
     def _collect_sub_answers(
         self,
@@ -275,6 +413,7 @@ class CustomerServiceAgent:
         sub_questions: List[str],
         enable_hallucination_check: bool,
         retrieval_queries: Optional[List[str]] = None,
+        state: Optional[AgentState] = None,
     ) -> List[str]:
         """逐条子问题 RAG；可选与 sub_questions 等长的 retrieval_queries 仅用于向量/BM25 检索。"""
         if retrieval_queries is not None and len(retrieval_queries) != len(
@@ -290,9 +429,21 @@ class CustomerServiceAgent:
                 if retrieval_queries is not None
                 else sub_q
             )
+            if state is not None:
+                state.status = AgentStatus.RETRIEVING
+                state.retrieval_queries.append(rq)
             raw_docs = self._retrieve_with_rewrite(rq, original_question=question)
+            if state is not None:
+                state.raw_docs.extend(raw_docs)
             pre_filter_n = len(raw_docs)
             docs = self._select_docs_for_rag(question, raw_docs)
+            image_docs = self._retrieve_image_caption_docs(rq, original_question=question)
+            if state is not None:
+                state.image_caption_docs.extend(image_docs)
+            if image_docs:
+                docs = self._merge_doc_lists_preserve_order(docs + image_docs)
+            if state is not None:
+                state.selected_docs.extend(docs)
             log_retrieved_docs(
                 rq,
                 docs,
@@ -306,6 +457,8 @@ class CustomerServiceAgent:
                 continue
 
             context = format_docs(docs)
+            if state is not None:
+                state.context = context
 
             if not context.strip():
                 sub_answers.append(
@@ -313,6 +466,8 @@ class CustomerServiceAgent:
                 )
                 continue
 
+            if state is not None:
+                state.status = AgentStatus.GENERATING
             response = (
                 self.rag_prompt
                 | self.llm
@@ -329,7 +484,11 @@ class CustomerServiceAgent:
                 continue
 
             if enable_hallucination_check:
+                if state is not None:
+                    state.status = AgentStatus.VERIFYING
                 grounding = check_grounding(context, response, self.llm)
+                if state is not None:
+                    state.grounding_result = grounding
                 if grounding == "HALLUCINATION":
                     sub_answers.append(
                         self._hallucination_fallback_answer(question, sub_q)
@@ -339,7 +498,68 @@ class CustomerServiceAgent:
                     response = response + LOW_CONFIDENCE_DISCLAIMER
 
             sub_answers.append(response)
+            if state is not None:
+                state.draft_answers.append(response)
         return sub_answers
+
+    def _retrieve_image_caption_docs(
+        self,
+        query: str,
+        *,
+        original_question: str,
+    ) -> List[Document]:
+        """从图片 caption 索引中召回可补充回答和图片 ID 的候选。"""
+        if self.image_caption_store is None or self.image_caption_top_k <= 0:
+            return []
+        try:
+            docs = self.image_caption_store.similarity_search(
+                query,
+                k=self.image_caption_top_k,
+            )
+        except Exception as e:
+            print(f"图片 caption 检索失败，已跳过: {e}")
+            return []
+
+        docs = filter_documents_by_manual_source(original_question, docs)
+        normalized: List[Document] = []
+        for doc in docs:
+            meta = dict(doc.metadata or {})
+            imgs = meta.get("related_images")
+            if isinstance(imgs, str):
+                try:
+                    imgs = json.loads(imgs)
+                except (json.JSONDecodeError, TypeError):
+                    imgs = []
+            if not imgs and meta.get("image_id"):
+                imgs = [meta["image_id"]]
+            content, content_images = self._normalize_image_caption_doc_text(
+                doc.page_content
+            )
+            if not imgs:
+                imgs = content_images
+            meta["related_images"] = imgs or []
+            meta.setdefault("doc_type", "image_caption")
+            normalized.append(Document(page_content=content, metadata=meta))
+        return normalized
+
+    @staticmethod
+    def _normalize_image_caption_doc_text(text: str) -> Tuple[str, List[str]]:
+        """清理图片 caption 索引内部标题，避免模型照抄“图片说明”。"""
+        cleaned = re.sub(
+            r"^\s*#\s*(?:图片说明|图片)\s+[^\n]+\n?",
+            "",
+            text or "",
+            flags=re.IGNORECASE,
+        )
+        cleaned = cleaned.strip()
+        image_ids = []
+        seen = set()
+        for img_id in re.findall(r"\[IMG:([^\]]+)\]", cleaned):
+            if img_id in seen:
+                continue
+            image_ids.append(img_id)
+            seen.add(img_id)
+        return cleaned, image_ids
 
     def _expand_query(self, question: str) -> str:
         """用 LLM 将问题改写为详细的扩展检索查询（单行输出）。"""
@@ -593,6 +813,10 @@ class CustomerServiceAgent:
             ("start the engine", "manual starting model", 30.0),
             ("clean a snowmobile", "# 1. cleaning", 28.0),
             ("clean snowmobile", "# 1. cleaning", 28.0),
+            ("锁屏", "# 设置设备锁", 36.0),
+            ("设备锁", "# 设置设备锁", 36.0),
+            ("拖曳速度", "# 练习4：拖曳速度操控", 36.0),
+            ("拖曳速度直行", "# 训练1：拖曳速度直行", 38.0),
             ("山地", "# 山地", 32.0),
             ("重要组成部件", "# 部件介绍", 28.0),
             ("测量我的心率", "# 心率信号丢失", 18.0),
@@ -850,6 +1074,10 @@ class CustomerServiceAgent:
                 return ordered
         if re.search(r"assembly|装配|组装", question or "", re.IGNORECASE):
             return self._prioritize_numbered_assembly_steps(preferred + rest)
+        if self._is_procedure_step_question(question):
+            ordered = self._prioritize_numbered_procedure_docs(preferred + rest)
+            if ordered:
+                return ordered
         return preferred + rest
 
     def _prioritize_docs_matching_titles(
@@ -877,6 +1105,43 @@ class CustomerServiceAgent:
         step_sigs = {doc.page_content.strip() for doc in step_docs}
         rest = [doc for doc in docs if doc.page_content.strip() not in step_sigs]
         return self._sort_docs_by_source_chunk_order(step_docs) + rest
+
+    @staticmethod
+    def _is_procedure_step_question(question: str) -> bool:
+        return bool(
+            re.search(
+                r"steps?|procedure|first\s+\w+|last\s+\w+|"
+                r"步骤|前[一二两三四五六七八九十0-9]+|最后|"
+                r"第[一二三四五六七八九十0-9]+步",
+                question or "",
+                re.IGNORECASE,
+            )
+        )
+
+    @staticmethod
+    def _numbered_step_count(text: str) -> int:
+        return len(
+            re.findall(
+                r"(?:^|\n)\s*(?:\d+[\.\)、)]|[①②③④⑤⑥⑦⑧⑨⑩])",
+                text or "",
+            )
+        )
+
+    def _prioritize_numbered_procedure_docs(
+        self, docs: List[Document]
+    ) -> Optional[List[Document]]:
+        numbered = [
+            (self._numbered_step_count(doc.page_content), i, doc)
+            for i, doc in enumerate(docs)
+        ]
+        numbered = [item for item in numbered if item[0] >= 2]
+        if not numbered:
+            return None
+
+        numbered.sort(key=lambda item: (-item[0], item[1]))
+        step_sigs = {doc.page_content.strip() for _, _, doc in numbered}
+        rest = [doc for doc in docs if doc.page_content.strip() not in step_sigs]
+        return [doc for _, _, doc in numbered] + rest
 
     def _drop_low_information_docs(self, docs: List[Document]) -> List[Document]:
         """剔除只有封面/产品名/单张图的片段，避免模型只输出标题。"""
@@ -1056,4 +1321,4 @@ class CustomerServiceAgent:
     def _should_use_customer_service_directly(cls, question: str) -> bool:
         """通用售后类问题优先走客服兜底，不进入说明书 RAG。"""
         normalized = re.sub(r"\s+", "", question or "")
-        return any(re.search(pattern, normalized, re.IGNORECASE) for pattern in cls.GENERIC_CUSTOMER_SERVICE_PATTERNS)
+        return should_use_customer_service_directly(normalized)

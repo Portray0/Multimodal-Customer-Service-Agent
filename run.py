@@ -21,7 +21,7 @@ def cmd_preprocess(args):
     )
     from src.preprocess.chunk_text import chunk_marked_text, save_chunks_to_jsonl
     from src.vector_store import build_vector_store
-    from langchain_huggingface import HuggingFaceEmbeddings
+    from src.embeddings import build_huggingface_embeddings
     import yaml
 
     with open(args.config, "r", encoding="utf-8") as f:
@@ -67,9 +67,7 @@ def cmd_preprocess(args):
 
     # --- 步骤 4: 构建向量索引 ---
     print("\n=== 步骤 3: 构建向量索引 ===")
-    embeddings = HuggingFaceEmbeddings(
-        model_name=config["embeddings"]["model_name"]
-    )
+    embeddings = build_huggingface_embeddings(config["embeddings"])
     vector_store_cfg = config["vector_store"]
     build_vector_store(all_chunks, embeddings, vector_store_cfg)
     store_type = vector_store_cfg.get("type", "faiss").lower()
@@ -108,6 +106,114 @@ def cmd_chat(args):
         print()
 
 
+def _load_config(path: str) -> dict:
+    import yaml
+
+    with open(path, "r", encoding="utf-8") as f:
+        raw = os.path.expandvars(f.read())
+    return yaml.safe_load(raw)
+
+
+def _init_chat_model_from_config(llm_config: dict):
+    from langchain.chat_models import init_chat_model
+
+    provider = (llm_config.get("provider") or "openai").strip().lower()
+    kwargs = {
+        "model": llm_config["model"],
+        "model_provider": llm_config["provider"],
+        "temperature": llm_config.get("temperature", 0.2),
+        "timeout": llm_config.get("timeout", 120),
+        "max_tokens": llm_config.get("max_tokens", 3000),
+    }
+    if provider == "google_genai":
+        api_key = (
+            llm_config.get("api_key")
+            or os.getenv("GOOGLE_API_KEY")
+            or os.getenv("GEMINI_API_KEY")
+        )
+        if api_key:
+            kwargs["api_key"] = api_key
+    else:
+        api_key = llm_config.get("api_key") or os.getenv("OPENAI_API_KEY")
+        if api_key:
+            kwargs["api_key"] = api_key
+        base_url = llm_config.get("base_url") or os.getenv("OPENAI_API_BASE", "").strip()
+        if base_url:
+            kwargs["base_url"] = base_url
+    return init_chat_model(**kwargs)
+
+
+def cmd_caption_images(args):
+    """为 data/images 下的图片生成 caption。"""
+    from src.preprocess.caption_images import batch_generate_captions
+
+    config = _load_config(args.config)
+    image_cfg = config.get("image_captions") or {}
+    data_cfg = config["data"]
+    captions_path = os.path.expandvars(
+        args.output or image_cfg.get("captions_path") or "./data_processed/image_captions/captions.json"
+    )
+    image_dir = os.path.expandvars(args.image_dir or data_cfg["images_path"])
+    output_dir = os.path.dirname(captions_path)
+    multimodal_llm = _init_chat_model_from_config(
+        config.get("multimodal_llm", config["llm"])
+    )
+    batch_generate_captions(
+        image_dir=image_dir,
+        output_dir=output_dir,
+        multimodal_llm=multimodal_llm,
+        max_images=args.limit,
+        resume=not args.no_resume,
+        output_filename=os.path.basename(captions_path),
+    )
+
+
+def cmd_build_image_index(args):
+    """构建图片 caption FAISS 索引。"""
+    from src.embeddings import build_huggingface_embeddings
+    from src.indexing.build_image_index import build_image_vector_store
+
+    config = _load_config(args.config)
+    image_cfg = config.get("image_captions") or {}
+    captions_path = os.path.expandvars(
+        args.captions or image_cfg.get("captions_path") or "./data_processed/image_captions/captions.json"
+    )
+    index_path = os.path.expandvars(
+        args.index or image_cfg.get("index_path") or "./index/image_caption_index/faiss"
+    )
+    chunks_path = os.path.expandvars(config["data"].get("chunks_output", ""))
+    embeddings = build_huggingface_embeddings(config["embeddings"])
+    build_image_vector_store(
+        captions_path=captions_path,
+        embeddings=embeddings,
+        index_path=index_path,
+        chunks_path=chunks_path,
+        build_batch_size=int(
+            image_cfg.get(
+                "build_batch_size",
+                config["vector_store"].get("build_batch_size", 64),
+            )
+        ),
+    )
+
+
+def cmd_context_captions(args):
+    """从说明书上下文生成低成本图片 caption。"""
+    from src.preprocess.image_context_captions import build_image_context_captions
+
+    config = _load_config(args.config)
+    image_cfg = config.get("image_captions") or {}
+    data_cfg = config["data"]
+    output_path = os.path.expandvars(
+        args.output or image_cfg.get("captions_path") or "./data_processed/image_captions/captions.json"
+    )
+    build_image_context_captions(
+        chunks_path=os.path.expandvars(data_cfg["chunks_output"]),
+        image_dir=os.path.expandvars(data_cfg["images_path"]),
+        output_path=output_path,
+    )
+
+
 def cmd_eval(args):
     """批量评测模式"""
     cmd = [
@@ -119,10 +225,14 @@ def cmd_eval(args):
         "--output", args.output,
         "--submission", args.submission,
     ]
+    if args.trace_output:
+        cmd.extend(["--trace-output", args.trace_output])
     if args.cot:
         cmd.append("--cot")
     if args.hallucination_check:
         cmd.append("--hallucination-check")
+    cmd.extend(["--max-retries", str(args.max_retries)])
+    cmd.extend(["--retry-delay", str(args.retry_delay)])
     subprocess.run(cmd, check=True)
 
 
@@ -146,8 +256,25 @@ def main():
     sub_eval.add_argument("--questions", default="eval/questions/questions_A.jsonl")
     sub_eval.add_argument("--output", default="eval/results/results_A.jsonl")
     sub_eval.add_argument("--submission", default="submissions/answer_A.json")
+    sub_eval.add_argument("--trace-output", default=None)
     sub_eval.add_argument("--cot", action="store_true", help="启用思维链拆解")
     sub_eval.add_argument("--hallucination-check", action="store_true", help="启用幻觉检查")
+
+    sub_eval.add_argument("--max-retries", type=int, default=3)
+    sub_eval.add_argument("--retry-delay", type=float, default=5.0)
+
+    sub_caption = subparsers.add_parser("caption-images", help="生成图片 caption")
+    sub_caption.add_argument("--image-dir", default=None)
+    sub_caption.add_argument("--output", default=None)
+    sub_caption.add_argument("--limit", type=int, default=None)
+    sub_caption.add_argument("--no-resume", action="store_true")
+
+    sub_img_index = subparsers.add_parser("build-image-index", help="构建图片 caption 索引")
+    sub_img_index.add_argument("--captions", default=None)
+    sub_img_index.add_argument("--index", default=None)
+
+    sub_context_caps = subparsers.add_parser("context-captions", help="从说明书上下文生成图片 caption")
+    sub_context_caps.add_argument("--output", default=None)
 
     args = parser.parse_args()
 
@@ -157,6 +284,12 @@ def main():
         cmd_chat(args)
     elif args.command == "eval":
         cmd_eval(args)
+    elif args.command == "caption-images":
+        cmd_caption_images(args)
+    elif args.command == "build-image-index":
+        cmd_build_image_index(args)
+    elif args.command == "context-captions":
+        cmd_context_captions(args)
     else:
         parser.print_help()
 

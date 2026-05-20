@@ -7,6 +7,7 @@ import argparse
 import time
 import csv
 import re
+import warnings
 from pathlib import Path
 from typing import List, Dict
 
@@ -15,10 +16,19 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from src.agent.agent import CustomerServiceAgent, load_config, load_prompts
 
+warnings.filterwarnings(
+    "ignore",
+    message="Relevance scores must be between 0 and 1.*",
+)
+
 
 DEFAULT_QUESTIONS_PATH = "eval/questions/questions_A.jsonl"
 DEFAULT_OUTPUT_PATH = "eval/results/results_A.jsonl"
 DEFAULT_SUBMISSION_PATH = "submissions/answer_A.json"
+IMAGE_CAPTION_HEADING_RE = re.compile(
+    "^\\s*#\\s*(?:\\u56fe\\u7247\\u8bf4\\u660e|\\u56fe\\u7247)\\s+[^\\n]+\\n?",
+    flags=re.IGNORECASE | re.MULTILINE,
+)
 
 
 def normalize_question_text(question: str) -> str:
@@ -40,6 +50,7 @@ def normalize_question_text(question: str) -> str:
 def normalize_submission_text(answer: str) -> str:
     """将提交答案压成单段文本，避免换行分段直接写入 CSV。"""
     text = (answer or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = IMAGE_CAPTION_HEADING_RE.sub("", text)
     text = re.sub(r"\s*\n\s*", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text
@@ -133,46 +144,98 @@ def run_evaluation(
     output_path: str,
     enable_cot: bool = False,
     enable_hallucination_check: bool = False,
+    max_retries: int = 3,
+    retry_delay: float = 5.0,
+    trace_output_path: str = None,
 ):
     """批量运行 Agent 回答，逐条保存结果"""
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     results = []
+    trace_file = None
 
-    for i, q in enumerate(questions):
-        qid = q.get("id", i + 1)
-        question_text = q.get("question", "")
-        image_path = q.get("image_path")
+    try:
+        if trace_output_path:
+            trace_dir = os.path.dirname(trace_output_path)
+            if trace_dir:
+                os.makedirs(trace_dir, exist_ok=True)
+            trace_file = open(trace_output_path, "w", encoding="utf-8")
 
-        print(f"\n[{i+1}/{len(questions)}] 题目 {qid}: {question_text[:60]}...")
-        start_time = time.time()
+        with open(output_path, "w", encoding="utf-8") as f:
+            for i, q in enumerate(questions):
+                qid = q.get("id", i + 1)
+                question_text = q.get("question", "")
+                image_path = q.get("image_path")
 
-        try:
-            answer_text, image_ids = agent.answer(
-                question=question_text,
-                image_path=image_path,
-                enable_cot=enable_cot,
-                enable_hallucination_check=enable_hallucination_check,
-            )
-        except Exception as e:
-            answer_text = f"回答生成失败: {e}"
-            image_ids = []
-            print(f"  错误: {e}")
+                print(f"\n[{i+1}/{len(questions)}] 题目 {qid}: {question_text[:60]}...", flush=True)
+                start_time = time.time()
 
-        elapsed = time.time() - start_time
-        result = {
-            "id": qid,
-            "question": question_text,
-            "answer": answer_text,
-            "image_ids": image_ids,
-            "elapsed_seconds": round(elapsed, 2),
-        }
-        results.append(result)
+                answer_text = ""
+                image_ids = []
+                trace = None
+                for attempt in range(max_retries + 1):
+                    try:
+                        if hasattr(agent, "answer_with_trace"):
+                            answer_text, image_ids, trace = agent.answer_with_trace(
+                                question=question_text,
+                                image_path=image_path,
+                                enable_cot=enable_cot,
+                                enable_hallucination_check=enable_hallucination_check,
+                            )
+                        else:
+                            answer_text, image_ids = agent.answer(
+                                question=question_text,
+                                image_path=image_path,
+                                enable_cot=enable_cot,
+                                enable_hallucination_check=enable_hallucination_check,
+                            )
+                        break
+                    except Exception as e:
+                        if attempt < max_retries:
+                            wait_seconds = retry_delay * (attempt + 1)
+                            print(
+                                f"  错误: {e}，{wait_seconds:.0f}s 后重试 "
+                                f"{attempt + 1}/{max_retries}",
+                                flush=True,
+                            )
+                            time.sleep(wait_seconds)
+                        else:
+                            answer_text = f"回答生成失败: {e}"
+                            image_ids = []
+                            trace = {
+                                "question": question_text,
+                                "errors": [str(e)],
+                                "status": "failed",
+                            }
+                            print(f"  错误: {e}", flush=True)
 
-        print(f"  耗时 {elapsed:.1f}s，回答长度 {len(answer_text)} 字，配图 {len(image_ids)} 张")
+                elapsed = time.time() - start_time
+                result = {
+                    "id": qid,
+                    "question": question_text,
+                    "answer": answer_text,
+                    "image_ids": image_ids,
+                    "elapsed_seconds": round(elapsed, 2),
+                }
+                results.append(result)
+                f.write(json.dumps(result, ensure_ascii=False) + "\n")
+                f.flush()
+                if trace_file is not None:
+                    trace_file.write(
+                        json.dumps(
+                            {"id": qid, "trace": trace},
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+                    trace_file.flush()
 
-    with open(output_path, "w", encoding="utf-8") as f:
-        for r in results:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+                print(
+                    f"  耗时 {elapsed:.1f}s，回答长度 {len(answer_text)} 字，配图 {len(image_ids)} 张",
+                    flush=True,
+                )
+    finally:
+        if trace_file is not None:
+            trace_file.close()
 
     print(f"\n全部完成！结果保存到 {output_path}")
     return results
@@ -216,8 +279,11 @@ def main():
     parser.add_argument("--questions", default=DEFAULT_QUESTIONS_PATH)
     parser.add_argument("--output", default=DEFAULT_OUTPUT_PATH)
     parser.add_argument("--submission", default=DEFAULT_SUBMISSION_PATH)
+    parser.add_argument("--trace-output", default=None)
     parser.add_argument("--cot", action="store_true", help="启用思维链拆解")
     parser.add_argument("--hallucination-check", action="store_true", help="启用幻觉检查")
+    parser.add_argument("--max-retries", type=int, default=3)
+    parser.add_argument("--retry-delay", type=float, default=5.0)
     args = parser.parse_args()
 
     args.output, args.submission = resolve_output_paths(
@@ -237,6 +303,9 @@ def main():
         output_path=args.output,
         enable_cot=args.cot,
         enable_hallucination_check=args.hallucination_check,
+        max_retries=args.max_retries,
+        retry_delay=args.retry_delay,
+        trace_output_path=args.trace_output,
     )
     export_submission(results, args.submission)
 

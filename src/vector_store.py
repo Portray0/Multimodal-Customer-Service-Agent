@@ -26,6 +26,47 @@ def _normalize_metadata_for_milvus(documents: List[Document]) -> List[Document]:
     return normalized
 
 
+def _batched_documents(documents: List[Document], batch_size: int):
+    for start in range(0, len(documents), batch_size):
+        yield start, documents[start : start + batch_size]
+
+
+def _build_faiss_vector_store(
+    documents: List[Document],
+    embeddings,
+    index_path: str,
+    build_batch_size: int,
+):
+    from langchain_community.vectorstores import FAISS
+
+    normalized_docs = _normalize_metadata_for_faiss(documents)
+    if not normalized_docs:
+        raise ValueError("Cannot build a FAISS index with no documents.")
+
+    os.makedirs(os.path.dirname(index_path), exist_ok=True)
+    if os.path.exists(index_path):
+        shutil.rmtree(index_path)
+
+    batch_size = max(1, int(build_batch_size or len(normalized_docs)))
+    total = len(normalized_docs)
+    print(
+        f"Building FAISS index: {total} documents, batch_size={batch_size}",
+        flush=True,
+    )
+
+    vector_store = None
+    for start, batch in _batched_documents(normalized_docs, batch_size):
+        end = start + len(batch)
+        print(f"  embedding documents {start + 1}-{end}/{total}", flush=True)
+        if vector_store is None:
+            vector_store = FAISS.from_documents(batch, embeddings)
+        else:
+            vector_store.add_documents(batch)
+
+    vector_store.save_local(index_path)
+    return vector_store
+
+
 def build_vector_store(documents: List[Document], embeddings, vector_store_config: dict):
     """
     根据配置构建向量库并持久化。
@@ -36,18 +77,13 @@ def build_vector_store(documents: List[Document], embeddings, vector_store_confi
     store_type = vector_store_config.get("type", "faiss").lower()
 
     if store_type == "faiss":
-        from langchain_community.vectorstores import FAISS
-
         index_path = vector_store_config["index_path"]
-        os.makedirs(os.path.dirname(index_path), exist_ok=True)
-        if os.path.exists(index_path):
-            shutil.rmtree(index_path)
-        vector_store = FAISS.from_documents(
-            _normalize_metadata_for_faiss(documents),
+        return _build_faiss_vector_store(
+            documents,
             embeddings,
+            index_path,
+            int(vector_store_config.get("build_batch_size", 64)),
         )
-        vector_store.save_local(index_path)
-        return vector_store
 
     if store_type == "milvus":
         from langchain_milvus import Milvus

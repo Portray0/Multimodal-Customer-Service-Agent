@@ -5,6 +5,7 @@
 import os
 import json
 import base64
+from pathlib import Path
 from typing import List, Dict, Optional
 
 from langchain_core.messages import HumanMessage
@@ -52,6 +53,9 @@ def batch_generate_captions(
     multimodal_llm,
     prompt: Optional[str] = None,
     supported_exts: Optional[List[str]] = None,
+    max_images: Optional[int] = None,
+    resume: bool = True,
+    output_filename: str = "captions.json",
 ) -> List[Dict]:
     """
     批量为目录下的图片生成 caption。
@@ -61,18 +65,32 @@ def batch_generate_captions(
         supported_exts = [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"]
 
     os.makedirs(output_dir, exist_ok=True)
+    output_path = os.path.join(output_dir, output_filename)
+    existing_by_name: Dict[str, Dict] = {}
+    if resume and os.path.exists(output_path):
+        with open(output_path, "r", encoding="utf-8") as f:
+            for record in json.load(f):
+                existing_by_name[record.get("image_filename", "")] = record
+
     image_files = [
-        f for f in os.listdir(image_dir)
-        if os.path.splitext(f)[1].lower() in supported_exts
+        str(p.relative_to(image_dir))
+        for p in sorted(Path(image_dir).rglob("*"))
+        if p.is_file() and p.suffix.lower() in supported_exts
     ]
+    if max_images is not None:
+        image_files = image_files[:max_images]
 
     captions = []
     for i, filename in enumerate(image_files):
+        if filename in existing_by_name and existing_by_name[filename].get("caption"):
+            captions.append(existing_by_name[filename])
+            continue
         image_path = os.path.join(image_dir, filename)
         print(f"[{i+1}/{len(image_files)}] 生成 caption: {filename}")
         try:
             caption = generate_caption(image_path, multimodal_llm, prompt=prompt)
             record = {
+                "image_id": os.path.splitext(os.path.basename(filename))[0],
                 "image_filename": filename,
                 "image_path": image_path,
                 "caption": caption,
@@ -86,8 +104,9 @@ def batch_generate_captions(
                 "caption": "",
                 "error": str(e),
             })
+        with open(output_path, "w", encoding="utf-8") as f:
+            json.dump(captions, f, ensure_ascii=False, indent=2)
 
-    output_path = os.path.join(output_dir, "captions.json")
     with open(output_path, "w", encoding="utf-8") as f:
         json.dump(captions, f, ensure_ascii=False, indent=2)
     print(f"Caption 生成完成，结果保存到 {output_path}")
