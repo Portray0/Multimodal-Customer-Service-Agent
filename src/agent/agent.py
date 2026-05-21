@@ -32,7 +32,7 @@ from src.agent.routing import (
     should_use_customer_service_directly,
 )
 from src.agent.state import AgentState, AgentStatus, AgentTrace
-from src.agent.state import AgentInput, ContextBundle
+from src.agent.state import AgentInput, AgentOutput, ContextBundle, ToolResult
 from src.answer_refinement import should_refine_answer
 from src.embeddings import build_huggingface_embeddings
 from src.indexing.build_image_index import load_image_vector_store
@@ -342,6 +342,65 @@ class CustomerServiceAgent:
                 selection_reasons=[],
                 context_text=state.context,
             )
+        if state.agent_output is None:
+            route = ""
+            confidence = 0.0
+            if state.route_decision is not None:
+                route = state.route_decision.route.value
+                confidence = state.route_decision.confidence
+            state.agent_output = AgentOutput(
+                answer_text=state.final_answer or state.text_with_pic,
+                text_with_pic=state.text_with_pic,
+                image_ids=state.image_ids,
+                route=route,
+                confidence=confidence,
+                trace_id=state.request_id,
+            )
+
+    @staticmethod
+    def _record_tool_result(
+        state: Optional[AgentState],
+        *,
+        tool: str,
+        ok: bool,
+        output=None,
+        error: str = "",
+        retryable: bool = False,
+        **metadata,
+    ) -> None:
+        if state is None:
+            return
+        meta = {"tool": tool}
+        meta.update(metadata)
+        state.tool_results.append(
+            ToolResult(
+                ok=ok,
+                output=output,
+                error=error,
+                metadata=meta,
+                retryable=retryable,
+            )
+        )
+
+    @staticmethod
+    def _record_llm_call(
+        state: Optional[AgentState],
+        *,
+        name: str,
+        ok: bool = True,
+        usage: Optional[dict] = None,
+        error: str = "",
+    ) -> None:
+        if state is None:
+            return
+        record = {
+            "name": name,
+            "ok": ok,
+            "usage": usage or {},
+        }
+        if error:
+            record["error"] = error
+        state.llm_calls.append(record)
 
     @staticmethod
     def _infer_trace_language(text: str) -> str:
@@ -380,6 +439,12 @@ class CustomerServiceAgent:
             ),
         )
         state.status = AgentStatus.ROUTED
+        self._record_tool_result(
+            state,
+            tool="router",
+            ok=True,
+            output=state.route_decision.to_dict(),
+        )
 
         if state.route_decision.route == AgentRoute.HUMAN_REVIEW:
             answer = self._human_review_answer(question)
@@ -396,10 +461,17 @@ class CustomerServiceAgent:
                 selection_reasons=["human_review_required"],
                 context_text="",
             )
+            self._record_tool_result(
+                state,
+                tool="human_review_gate",
+                ok=True,
+                output={"status": state.status.value},
+            )
             return text_with_pic, image_ids
 
         if state.route_decision.route == AgentRoute.CUSTOMER_SERVICE:
             fallback_answer = self._fallback_customer_service_answer(question)
+            self._record_llm_call(state, name="customer_service_fallback")
             text_with_pic, image_ids = postprocess_answer(fallback_answer)
             state.final_answer = fallback_answer
             state.text_with_pic = text_with_pic
@@ -412,12 +484,19 @@ class CustomerServiceAgent:
                 selection_reasons=["customer_service_route"],
                 context_text="",
             )
+            self._record_tool_result(
+                state,
+                tool="customer_service_fallback",
+                ok=True,
+                output={"image_ids": image_ids},
+            )
             return text_with_pic, image_ids
 
         if enable_cot:
             sub_questions = decompose_question(
                 query, self.llm, prompt_template=self.decompose_prompt_tpl
             )
+            self._record_llm_call(state, name="question_decomposition")
         else:
             sub_questions = [query]
         state.sub_questions = sub_questions
@@ -429,6 +508,8 @@ class CustomerServiceAgent:
             question, sub_answers, self.llm,
             prompt_template=self.merge_prompt_tpl,
         )
+        if len(sub_answers) > 1:
+            self._record_llm_call(state, name="answer_merge")
         state.merged_answer = raw_answer
 
         if (
@@ -451,6 +532,8 @@ class CustomerServiceAgent:
                     self.llm,
                     prompt_template=self.merge_prompt_tpl,
                 )
+                if len(sub_answers_retry) > 1:
+                    self._record_llm_call(state, name="answer_merge_retry")
                 state.merged_answer = raw_answer
 
         raw_answer = self._refine_answer_if_needed(question, raw_answer)
@@ -529,6 +612,18 @@ class CustomerServiceAgent:
                 docs = self._merge_doc_lists_preserve_order(docs + image_docs)
             if state is not None:
                 state.selected_docs.extend(docs)
+                self._record_tool_result(
+                    state,
+                    tool="retrieval",
+                    ok=True,
+                    output={
+                        "raw_docs": len(raw_docs),
+                        "selected_docs": len(docs),
+                        "image_caption_docs": len(image_docs),
+                    },
+                    retryable=True,
+                    query=rq,
+                )
             log_retrieved_docs(
                 rq,
                 docs,
@@ -536,9 +631,14 @@ class CustomerServiceAgent:
                 rag_relevance_threshold=self.rag_relevance_threshold,
             )
             if not docs:
-                sub_answers.append(
-                    self._no_rag_docs_answer(question, sub_q)
+                no_docs_answer = self._no_rag_docs_answer(question, sub_q)
+                self._record_tool_result(
+                    state,
+                    tool="rag_no_docs_fallback",
+                    ok=True,
+                    output={"answer_length": len(no_docs_answer)},
                 )
+                sub_answers.append(no_docs_answer)
                 continue
 
             context = format_docs(docs)
@@ -569,23 +669,38 @@ class CustomerServiceAgent:
                 "context": context,
                 "question": sub_q,
             })
+            self._record_llm_call(state, name="rag_generation")
 
             if self._needs_customer_service_fallback(response):
-                sub_answers.append(
-                    self._rag_no_hit_answer(question, sub_q, response)
+                fallback_answer = self._rag_no_hit_answer(question, sub_q, response)
+                self._record_tool_result(
+                    state,
+                    tool="rag_no_hit_fallback",
+                    ok=True,
+                    output={"answer_length": len(fallback_answer)},
                 )
+                sub_answers.append(fallback_answer)
                 continue
 
             if enable_hallucination_check:
                 if state is not None:
                     state.status = AgentStatus.VERIFYING
                 grounding = check_grounding(context, response, self.llm)
+                self._record_llm_call(state, name="grounding_check")
                 if state is not None:
                     state.grounding_result = grounding
                 if grounding == "HALLUCINATION":
-                    sub_answers.append(
-                        self._hallucination_fallback_answer(question, sub_q)
+                    fallback_answer = self._hallucination_fallback_answer(
+                        question,
+                        sub_q,
                     )
+                    self._record_tool_result(
+                        state,
+                        tool="hallucination_fallback",
+                        ok=True,
+                        output={"answer_length": len(fallback_answer)},
+                    )
+                    sub_answers.append(fallback_answer)
                     continue
                 if grounding == "PARTIAL":
                     response = response + LOW_CONFIDENCE_DISCLAIMER

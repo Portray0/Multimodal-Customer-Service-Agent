@@ -22,3 +22,29 @@
   - `.venv\Scripts\python.exe -m unittest discover tests -v`
   - Result: 26 tests passed, with existing FAISS/SWIG deprecation warnings.
 - Ran `git diff --check`; no whitespace errors, only Windows line-ending warnings.
+
+## 2026-05-21
+
+- User requested all subsequent phases be completed.
+- Reviewed design gaps after Phase 3: `AgentOutput`, `llm_calls`, tool trace records, state snapshots, and richer summary metrics remain.
+- Added failing final-phase tests for `AgentOutput`, `tool_results`, `llm_calls`, state snapshots, and expanded summary metrics.
+- Verified RED:
+  - `tests.test_agent_state_trace` failed because `AgentOutput` did not exist.
+  - `tests.test_eval_tracing` failed because `traces_state_snapshots.jsonl` was not written.
+- Implemented final-phase trace output fields:
+  - Added `AgentOutput` serialization to traces.
+  - Populated high-level `tool_results` and `llm_calls` records in routing, human review, customer-service fallback, retrieval, generation, merge, and grounding paths.
+  - Added eval state snapshot JSONL output and expanded trace summary metrics.
+- Verified GREEN:
+  - `.venv\Scripts\python.exe -m unittest tests.test_agent_state_trace -v`
+  - `.venv\Scripts\python.exe -m unittest tests.test_eval_tracing -v`
+- Ran final-phase focused regression:
+  - `.venv\Scripts\python.exe -m unittest tests.test_agent_state_trace tests.test_eval_tracing tests.test_eval_retry_failed tests.test_agent_routing_framework -v`
+  - Result: 14 tests passed.
+- Ran full verification:
+  - `.venv\Scripts\python.exe -m unittest discover tests -v`
+  - Result: 27 tests passed, with existing FAISS/SWIG deprecation warnings.
+- Ran `git diff --check`.
+  - Result: exit code 0; no whitespace errors, only Windows line-ending warnings.
+- Staged only final-phase code, tests, and planning docs; left unrelated config and `data/images` changes unstaged.
+- Created final-phase commit `feat: complete agent framework observability`.

@@ -6,6 +6,7 @@ from src.agent.agent import CustomerServiceAgent
 from src.agent.routing import AgentRoute, RouteDecision
 from src.agent.state import (
     AgentInput,
+    AgentOutput,
     AgentState,
     AgentStatus,
     AgentTrace,
@@ -115,6 +116,49 @@ class AgentStateTraceTests(unittest.TestCase):
         self.assertEqual(result.to_dict()["error"], "timeout")
         self.assertTrue(result.to_dict()["retryable"])
 
+    def test_trace_contains_output_and_observability_records(self):
+        output = AgentOutput(
+            answer_text="manual text [IMG:abc]",
+            text_with_pic="manual text <PIC>",
+            image_ids=["abc"],
+            route="manual_rag",
+            confidence=0.7,
+            trace_id="req-3",
+        )
+        state = AgentState(
+            request_id="req-3",
+            original_question="question",
+            agent_output=output,
+            tool_results=[
+                ToolResult(
+                    ok=True,
+                    output={"documents": 2},
+                    metadata={"tool": "retrieval"},
+                    retryable=True,
+                )
+            ],
+            llm_calls=[
+                {
+                    "name": "rag_generation",
+                    "ok": True,
+                    "usage": {
+                        "prompt_tokens": 10,
+                        "completion_tokens": 3,
+                        "total_tokens": 13,
+                    },
+                }
+            ],
+            status=AgentStatus.COMPLETED,
+        )
+
+        trace = AgentTrace.from_state(state).to_dict()
+
+        self.assertEqual(trace["agent_output"]["trace_id"], "req-3")
+        self.assertEqual(trace["agent_output"]["route"], "manual_rag")
+        self.assertEqual(trace["tool_results"][0]["metadata"]["tool"], "retrieval")
+        self.assertEqual(trace["tool_results"][0]["output"]["documents"], 2)
+        self.assertEqual(trace["llm_calls"][0]["usage"]["total_tokens"], 13)
+
 
 class LightweightTraceAgent(CustomerServiceAgent):
     def __init__(self):
@@ -162,6 +206,9 @@ class AgentAnswerTraceApiTests(unittest.TestCase):
         self.assertEqual(trace["agent_input"]["question"], "hello")
         self.assertEqual(trace["agent_input"]["language"], "en")
         self.assertIsNotNone(trace["context_bundle"])
+        self.assertEqual(trace["agent_output"]["text_with_pic"], "ok")
+        self.assertEqual(trace["agent_output"]["route"], "customer_service")
+        self.assertEqual(trace["agent_output"]["trace_id"], trace["request_id"])
 
     def test_answer_with_trace_preserves_human_review_status(self):
         agent = MinimalHumanReviewAgent()

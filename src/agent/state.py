@@ -86,6 +86,26 @@ class ContextBundle:
 
 
 @dataclass
+class AgentOutput:
+    answer_text: str
+    text_with_pic: str
+    image_ids: List[str] = field(default_factory=list)
+    route: str = ""
+    confidence: float = 0.0
+    trace_id: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "answer_text": self.answer_text,
+            "text_with_pic": self.text_with_pic,
+            "image_ids": self.image_ids,
+            "route": self.route,
+            "confidence": self.confidence,
+            "trace_id": self.trace_id,
+        }
+
+
+@dataclass
 class AgentState:
     request_id: str
     original_question: str
@@ -101,6 +121,9 @@ class AgentState:
     selected_docs: List[Document] = field(default_factory=list)
     image_caption_docs: List[Document] = field(default_factory=list)
     context_bundle: Optional[ContextBundle] = None
+    agent_output: Optional[AgentOutput] = None
+    tool_results: List[ToolResult] = field(default_factory=list)
+    llm_calls: List[dict] = field(default_factory=list)
     context: str = ""
     draft_answers: List[str] = field(default_factory=list)
     merged_answer: str = ""
@@ -155,6 +178,15 @@ class AgentTrace:
                 if state.context_bundle is not None
                 else None
             ),
+            "agent_output": (
+                state.agent_output.to_dict()
+                if state.agent_output is not None
+                else None
+            ),
+            "tool_results": [
+                result.to_dict() for result in state.tool_results
+            ],
+            "llm_calls": state.llm_calls,
             "grounding_result": state.grounding_result,
             "final_answer": state.final_answer,
             "text_with_pic": state.text_with_pic,

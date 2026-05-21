@@ -1,26 +1,27 @@
-# Agent Framework Phase 3 Task Plan
+# Agent Framework Final Phase Task Plan
 
 ## Goal
 
-Finish the remaining practical Agent framework reliability loop: human-review routing for high-risk requests and retry-only-failed batch evaluation.
+Finish all remaining Agent framework phases from the design: structured output protocol, richer observability, and batch state snapshots.
 
 ## Current Phase
 
-- Status: in_progress
+- Status: complete
 - Branch: codex/agent-framework
-- Scope: routing, trace/status preservation, eval retry filtering, CLI passthrough, tests, plan docs.
+- Scope: AgentOutput, tool/LLM trace records, state snapshots, summary metrics, tests, plan docs.
 
 ## Tasks
 
-- [x] Phase 3 plan document
-- [x] Human-review route tests and implementation
-- [x] Retry-failed ID tests and implementation
-- [x] CLI passthrough and docs plan update
+- [x] Phase 4 plan document
+- [x] AgentOutput serialization and trace tests
+- [x] Tool/LLM observability fields
+- [x] Batch state snapshot output
+- [x] Expanded trace summary metrics
 - [x] Focused and full verification
-- [x] Commit only Phase 3 files
+- [x] Commit only final-phase files
 
 ## Guardrails
 
 - Do not touch local config or data/images changes.
-- Keep retrieval ranking, prompts, and answer formatting behavior unchanged except for high-risk human-review requests.
+- Keep retrieval ranking, prompts, and answer formatting behavior unchanged.
 - Use TDD for production behavior.

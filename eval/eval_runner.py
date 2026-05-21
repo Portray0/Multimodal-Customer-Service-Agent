@@ -178,11 +178,22 @@ def _trace_summary_path(trace_output_path: str) -> str:
     return str(path.with_name(f"{path.stem}_summary.json"))
 
 
+def _trace_state_snapshot_path(trace_output_path: str) -> str:
+    path = Path(trace_output_path)
+    return str(path.with_name(f"{path.stem}_state_snapshots.jsonl"))
+
+
 def _build_trace_summary(trace_rows: List[Dict], results: List[Dict]) -> Dict:
     route_counts: Dict[str, int] = {}
     status_counts: Dict[str, int] = {}
     failed_questions = 0
     answers_with_images = 0
+    human_review_questions = 0
+    total_selected_docs = 0
+    total_retrieval_queries = 0
+    total_prompt_tokens = 0
+    total_completion_tokens = 0
+    total_tokens = 0
     total_elapsed = 0.0
 
     for trace_row, result in zip(trace_rows, results):
@@ -196,18 +207,45 @@ def _build_trace_summary(trace_rows: List[Dict], results: List[Dict]) -> Dict:
 
         if status == "failed" or trace.get("errors"):
             failed_questions += 1
+        if status == "needs_human" or route == "human_review":
+            human_review_questions += 1
         if result.get("image_ids"):
             answers_with_images += 1
+        total_retrieval_queries += len(trace.get("retrieval_queries") or [])
+        context_bundle = trace.get("context_bundle") or {}
+        selected_doc_ids = context_bundle.get("selected_doc_ids")
+        if selected_doc_ids is not None:
+            total_selected_docs += len(selected_doc_ids)
+        else:
+            total_selected_docs += len(context_bundle.get("documents") or [])
+        for llm_call in trace.get("llm_calls") or []:
+            usage = llm_call.get("usage") or {}
+            total_prompt_tokens += int(usage.get("prompt_tokens") or 0)
+            total_completion_tokens += int(usage.get("completion_tokens") or 0)
+            total_tokens += int(usage.get("total_tokens") or 0)
         total_elapsed += float(result.get("elapsed_seconds") or 0.0)
 
     total_questions = len(results)
     average_elapsed = round(total_elapsed / total_questions, 3) if total_questions else 0.0
+    average_selected_docs = (
+        round(total_selected_docs / total_questions, 3) if total_questions else 0.0
+    )
+    average_retrieval_queries = (
+        round(total_retrieval_queries / total_questions, 3) if total_questions else 0.0
+    )
     return {
         "total_questions": total_questions,
         "route_counts": route_counts,
         "status_counts": status_counts,
         "answers_with_images": answers_with_images,
         "failed_questions": failed_questions,
+        "human_review_questions": human_review_questions,
+        "average_selected_docs": average_selected_docs,
+        "average_retrieval_queries": average_retrieval_queries,
+        "total_prompt_tokens": total_prompt_tokens,
+        "total_completion_tokens": total_completion_tokens,
+        "total_tokens": total_tokens,
+        "estimated_cost_usd": None,
         "average_elapsed_seconds": average_elapsed,
     }
 
@@ -227,6 +265,7 @@ def run_evaluation(
     results = []
     trace_rows = []
     trace_file = None
+    state_file = None
 
     try:
         if trace_output_path:
@@ -234,6 +273,11 @@ def run_evaluation(
             if trace_dir:
                 os.makedirs(trace_dir, exist_ok=True)
             trace_file = open(trace_output_path, "w", encoding="utf-8")
+            state_file = open(
+                _trace_state_snapshot_path(trace_output_path),
+                "w",
+                encoding="utf-8",
+            )
 
         with open(output_path, "w", encoding="utf-8") as f:
             for i, q in enumerate(questions):
@@ -301,6 +345,14 @@ def run_evaluation(
                         json.dumps(trace_row, ensure_ascii=False) + "\n"
                     )
                     trace_file.flush()
+                    state_file.write(
+                        json.dumps(
+                            {"id": qid, "state": trace},
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+                    state_file.flush()
 
                 print(
                     f"  耗时 {elapsed:.1f}s，回答长度 {len(answer_text)} 字，配图 {len(image_ids)} 张",
@@ -309,9 +361,14 @@ def run_evaluation(
     finally:
         if trace_file is not None:
             trace_file.close()
+        if state_file is not None:
+            state_file.close()
 
     if trace_output_path:
         summary = _build_trace_summary(trace_rows, results)
+        summary["state_snapshot_path"] = _trace_state_snapshot_path(
+            trace_output_path
+        )
         with open(_trace_summary_path(trace_output_path), "w", encoding="utf-8") as f:
             json.dump(summary, f, ensure_ascii=False, indent=2)
 
