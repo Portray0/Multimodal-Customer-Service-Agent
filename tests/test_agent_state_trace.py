@@ -139,6 +139,15 @@ class LightweightTraceAgent(CustomerServiceAgent):
         return "ok", []
 
 
+class MinimalHumanReviewAgent(CustomerServiceAgent):
+    def __init__(self):
+        self.multimodal_llm = None
+        self.english_rag_only_no_customer_service_llm = True
+
+    def _collect_sub_answers(self, *args, **kwargs):
+        raise AssertionError("human review should not call retrieval")
+
+
 class AgentAnswerTraceApiTests(unittest.TestCase):
     def test_answer_with_trace_returns_existing_answer_shape_and_trace(self):
         agent = LightweightTraceAgent()
@@ -153,3 +162,20 @@ class AgentAnswerTraceApiTests(unittest.TestCase):
         self.assertEqual(trace["agent_input"]["question"], "hello")
         self.assertEqual(trace["agent_input"]["language"], "en")
         self.assertIsNotNone(trace["context_bundle"])
+
+    def test_answer_with_trace_preserves_human_review_status(self):
+        agent = MinimalHumanReviewAgent()
+
+        answer, image_ids, trace = agent.answer_with_trace(
+            "My product caught fire and I need compensation for medical bills."
+        )
+
+        self.assertEqual(image_ids, [])
+        self.assertIn("manual review", answer.lower())
+        self.assertEqual(trace["route_decision"]["route"], "human_review")
+        self.assertEqual(trace["route_decision"]["risk_level"], "high")
+        self.assertEqual(trace["status"], "needs_human")
+        self.assertEqual(
+            trace["context_bundle"]["selection_reasons"],
+            ["human_review_required"],
+        )

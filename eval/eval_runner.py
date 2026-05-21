@@ -9,7 +9,7 @@ import csv
 import re
 import warnings
 from pathlib import Path
-from typing import List, Dict
+from typing import List, Dict, Set
 
 import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -115,6 +115,41 @@ def load_questions(questions_path: str) -> List[Dict]:
         questions = load_questions_from_jsonl(questions_path)
     print(f"加载了 {len(questions)} 道赛题")
     return questions
+
+
+def load_failed_question_ids(previous_output_path: str) -> Set[str]:
+    failed_ids: Set[str] = set()
+    with open(previous_output_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if _is_failed_row(row) and row.get("id") is not None:
+                failed_ids.add(str(row["id"]))
+    return failed_ids
+
+
+def filter_questions_by_ids(questions: List[Dict], question_ids: Set[str]) -> List[Dict]:
+    normalized_ids = {str(qid) for qid in question_ids}
+    return [
+        question
+        for question in questions
+        if str(question.get("id")) in normalized_ids
+    ]
+
+
+def _is_failed_row(row: Dict) -> bool:
+    trace = row.get("trace")
+    if isinstance(trace, dict):
+        return trace.get("status") == "failed" or bool(trace.get("errors"))
+
+    answer = str(row.get("answer") or "")
+    return (
+        row.get("status") == "failed"
+        or bool(row.get("errors"))
+        or answer.startswith("回答生成失败")
+    )
 
 
 def resolve_output_paths(
@@ -323,6 +358,7 @@ def main():
     parser.add_argument("--output", default=DEFAULT_OUTPUT_PATH)
     parser.add_argument("--submission", default=DEFAULT_SUBMISSION_PATH)
     parser.add_argument("--trace-output", default=None)
+    parser.add_argument("--retry-failed-from", default=None)
     parser.add_argument("--cot", action="store_true", help="启用思维链拆解")
     parser.add_argument("--hallucination-check", action="store_true", help="启用幻觉检查")
     parser.add_argument("--max-retries", type=int, default=3)
@@ -340,6 +376,14 @@ def main():
     agent = CustomerServiceAgent(config, prompts)
 
     questions = load_questions(args.questions)
+    if args.retry_failed_from:
+        failed_ids = load_failed_question_ids(args.retry_failed_from)
+        original_count = len(questions)
+        questions = filter_questions_by_ids(questions, failed_ids)
+        print(
+            f"从 {args.retry_failed_from} 加载 {len(failed_ids)} 个失败题目 ID，"
+            f"本次重跑 {len(questions)}/{original_count} 道"
+        )
     results = run_evaluation(
         agent=agent,
         questions=questions,

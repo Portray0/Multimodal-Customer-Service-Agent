@@ -227,6 +227,8 @@ def cmd_eval(args):
     ]
     if args.trace_output:
         cmd.extend(["--trace-output", args.trace_output])
+    if args.retry_failed_from:
+        cmd.extend(["--retry-failed-from", args.retry_failed_from])
     if args.cot:
         cmd.append("--cot")
     if args.hallucination_check:
@@ -257,6 +259,7 @@ def main():
     sub_eval.add_argument("--output", default="eval/results/results_A.jsonl")
     sub_eval.add_argument("--submission", default="submissions/answer_A.json")
     sub_eval.add_argument("--trace-output", default=None)
+    sub_eval.add_argument("--retry-failed-from", default=None)
     sub_eval.add_argument("--cot", action="store_true", help="启用思维链拆解")
     sub_eval.add_argument("--hallucination-check", action="store_true", help="启用幻觉检查")
 

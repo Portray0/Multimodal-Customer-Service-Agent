@@ -303,7 +303,8 @@ class CustomerServiceAgent:
                 enable_hallucination_check,
                 state,
             )
-            state.status = AgentStatus.COMPLETED
+            if state.status != AgentStatus.NEEDS_HUMAN:
+                state.status = AgentStatus.COMPLETED
             state.text_with_pic = text_with_pic
             state.image_ids = image_ids
             state.final_answer = state.final_answer or text_with_pic
@@ -379,6 +380,23 @@ class CustomerServiceAgent:
             ),
         )
         state.status = AgentStatus.ROUTED
+
+        if state.route_decision.route == AgentRoute.HUMAN_REVIEW:
+            answer = self._human_review_answer(question)
+            text_with_pic, image_ids = postprocess_answer(answer)
+            state.status = AgentStatus.NEEDS_HUMAN
+            state.final_answer = answer
+            state.text_with_pic = text_with_pic
+            state.image_ids = image_ids
+            state.context_bundle = ContextBundle(
+                documents=[],
+                selected_doc_ids=[],
+                dropped_doc_ids=[],
+                image_ids=image_ids,
+                selection_reasons=["human_review_required"],
+                context_text="",
+            )
+            return text_with_pic, image_ids
 
         if state.route_decision.route == AgentRoute.CUSTOMER_SERVICE:
             fallback_answer = self._fallback_customer_service_answer(question)
@@ -459,6 +477,20 @@ class CustomerServiceAgent:
             print(f"答案二次润色失败，保留原答案: {e}")
             return answer
         return refined or answer
+
+    @staticmethod
+    def _human_review_answer(question: str) -> str:
+        if is_mainly_english_query(question or ""):
+            return (
+                "This request needs manual review by a support specialist. "
+                "Please keep your order information, product photos, and any "
+                "safety or medical records, and do not continue using the product "
+                "until support confirms the next step."
+            )
+        return (
+            "这个问题需要人工客服进一步核实处理。请先保留订单信息、产品照片和相关凭证，"
+            "在人工确认前不要继续使用可能存在安全风险的产品。"
+        )
 
     def _collect_sub_answers(
         self,

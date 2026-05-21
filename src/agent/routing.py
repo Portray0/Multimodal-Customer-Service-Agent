@@ -79,6 +79,17 @@ GENERIC_CUSTOMER_SERVICE_PATTERNS = (
 )
 
 
+HUMAN_REVIEW_PATTERNS = (
+    r"\b(caught fire|fire|smoke|explosion|electric shock|injur(?:y|ed)|"
+    r"compensation|medical bills?|lawsuit|legal action|lawyer)\b",
+    (
+        "\u8d54\u507f|\u533b\u7597\u8d39|\u8d77\u8bc9|\u5f8b\u5e08|"
+        "\u6cd5\u5f8b|\u53d7\u4f24|\u8d77\u706b|\u7740\u706b|"
+        "\u5192\u70df|\u7206\u70b8|\u89e6\u7535"
+    ),
+)
+
+
 def decide_route(
     question: str,
     *,
@@ -86,6 +97,13 @@ def decide_route(
     english_rag_only_no_customer_service_llm: bool = True,
 ) -> RouteDecision:
     normalized = re.sub(r"\s+", "", question or "")
+    if needs_human_review(question):
+        return RouteDecision(
+            route=AgentRoute.HUMAN_REVIEW,
+            reason="human_review_required",
+            confidence=0.98,
+            risk_level="high",
+        )
     if (
         should_use_customer_service_directly(normalized)
         and may_use_customer_service_llm(
@@ -108,6 +126,16 @@ def decide_route(
         route=AgentRoute.MANUAL_RAG,
         reason="manual_or_retrieval",
         confidence=0.70,
+    )
+
+
+def needs_human_review(question: str) -> bool:
+    text = question or ""
+    normalized = re.sub(r"\s+", "", text)
+    return any(
+        re.search(pattern, text, re.IGNORECASE)
+        or re.search(pattern, normalized, re.IGNORECASE)
+        for pattern in HUMAN_REVIEW_PATTERNS
     )
 
 
