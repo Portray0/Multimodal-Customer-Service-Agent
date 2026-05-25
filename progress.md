@@ -48,3 +48,40 @@
   - Result: exit code 0; no whitespace errors, only Windows line-ending warnings.
 - Staged only final-phase code, tests, and planning docs; left unrelated config and `data/images` changes unstaged.
 - Created final-phase commit `feat: complete agent framework observability`.
+
+## 2026-05-21 Project Documentation
+
+- User requested a detailed and educational project document.
+- Added a new documentation phase to `task_plan.md`.
+- Reviewed existing README, command entrypoint, config shape, Agent routing/state code, retrieval modules, preprocessing modules, eval tracing, and tests.
+- Created `docs/PROJECT_GUIDE.zh-CN.md` as an educational project guide covering:
+  - project purpose and architecture;
+  - ordinary LLM vs workflow vs multi-agent choice;
+  - data preprocessing, indexing, retrieval, routing, answer generation, trace, eval, reliability, and extension guidance;
+  - learning path and troubleshooting checklist.
+- Verified the document:
+  - `Test-Path docs\PROJECT_GUIDE.zh-CN.md` returned `True`.
+  - Markdown heading count: 28.
+  - Fenced code block count: 36, an even number.
+  - `Select-String` found no `TODO` or `TBD`.
+  - `git diff --check` exited 0, with only Windows line-ending warnings for existing modified files.
+
+## 2026-05-21 Resume-Aligned Documentation Enhancement
+
+- User requested `PROJECT_GUIDE.zh-CN.md` be enhanced so the resume version's RAG and four Agent engineering capabilities are all described in detail.
+- Added a resume-aligned documentation enhancement phase to `task_plan.md`.
+- Added section `18. 简历亮点到项目实现的详细映射` to `docs/PROJECT_GUIDE.zh-CN.md`.
+- Expanded the guide with detailed evidence for:
+  - `<PIC>` to `[IMG:id]` multimodal RAG data flow;
+  - FAISS + BM25 + dedupe + source filtering + threshold filtering + adjacent chunk completion + optional rerank;
+  - image caption retrieval as supplementary multimodal evidence;
+  - Workflow Agent architecture and task decomposition;
+  - `manual_rag`, `customer_service`, `decomposed_rag`, and `human_review` routing;
+  - `ToolResult`, `ContextBundle`, `AgentState`, `AgentTrace`, and `AgentOutput`;
+  - eval outputs, state snapshots, summary metrics, failed-question retry, and human-in-the-loop reliability.
+- Verified the enhanced document:
+  - Markdown heading count: 41.
+  - Fenced code block count: 52, an even number.
+  - `Select-String` found no `TODO` or `TBD`.
+  - Keyword checks found resume-relevant terms such as `ToolResult`, `ContextBundle`, `traces_state_snapshots`, `retry-failed-from`, `human_review`, and `needs_human`.
+  - `git diff --check` exited 0, with only Windows line-ending warnings for existing modified files.

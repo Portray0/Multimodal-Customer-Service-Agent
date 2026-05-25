@@ -2,18 +2,23 @@
 # 多模态客服智能体 - 主配置文件
 # ============================================================
 
+#$env:OPENAI_API_KEY="sk-0eab4f8d503475c4c43a82269e6c0675"
+
+
 # --- 大语言模型 ---
 llm:
-  model: "deepseek-v4-flash"
+  model: "gpt-5.5"
   provider: "openai"
+  base_url: "https://api.asxs.top/v1"
   temperature: 0.2
   timeout: 60
   max_tokens: 4000
 
 # 多模态模型（用于图片理解、caption 生成）
 multimodal_llm:
-  model: "moonshot-v1-8k"
+  model: "gpt-5.5"
   provider: "openai"
+  base_url: "https://api.asxs.top/v1"
   temperature: 0.2
   timeout: 60
   max_tokens: 1000
@@ -21,6 +26,17 @@ multimodal_llm:
 # --- Embedding 模型 ---
 embeddings:
   model_name: "BAAI/bge-m3"  # 多语言模型，同时支持中英文
+  cache_folder: "./models/huggingface"
+  encode_kwargs:
+    normalize_embeddings: true
+
+# --- 图片 Caption 检索 ---
+image_captions:
+  enabled: true
+  captions_path: "./data_processed/image_captions/captions.json"
+  index_path: "./index/image_caption_index/faiss"
+  top_k: 4
+  build_batch_size: 32
 
 # --- 数据路径 ---
 data:
@@ -32,6 +48,7 @@ data:
 vector_store:
   type: "faiss"
   index_path: "./index/text_index/faiss"
+  build_batch_size: 32
 
 # --- 文本切分 ---
 chunking:
