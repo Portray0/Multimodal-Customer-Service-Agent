@@ -1,5 +1,5 @@
 """
-多模态客服智能体：主 Agent 入口。
+Multimodal Customer Service Agent：主 Agent 入口。
 整合思维链拆解、RAG 检索、幻觉抑制。
 输出格式："回答文本(含<PIC>)", [图片ID列表]
 """
@@ -51,7 +51,7 @@ def load_prompts(prompts_path: str = "configs/prompts.yaml") -> dict:
 
 
 class CustomerServiceAgent:
-    """多模态客服智能体"""
+    """Multimodal Customer Service Agent"""
 
     SECTION_INTENT_RULES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
         (

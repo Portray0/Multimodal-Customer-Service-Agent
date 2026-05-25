@@ -88,7 +88,7 @@ def cmd_chat(args):
     prompts = load_prompts(args.prompts)
     agent = CustomerServiceAgent(config, prompts)
 
-    print("多模态客服智能体已启动，输入 'exit' 退出。\n")
+    print("Multimodal Customer Service Agent 已启动，输入 'exit' 退出。\n")
     while True:
         user_input = input("用户: ")
         if user_input.lower() in ("exit", "quit"):
@@ -239,7 +239,7 @@ def cmd_eval(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="多模态客服智能体")
+    parser = argparse.ArgumentParser(description="Multimodal Customer Service Agent")
     parser.add_argument("--config", default="configs/config.yaml")
     parser.add_argument("--prompts", default="configs/prompts.yaml")
 

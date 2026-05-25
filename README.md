@@ -1,6 +1,6 @@
-# 多模态 RAG 客服智能体
+# Multimodal Customer Service Agent
 
-一个面向产品说明书与电商售后场景的多模态 RAG（Retrieval-Augmented Generation）问答系统。项目将说明书文本和配图标记统一处理为可检索知识库，支持交互式客服问答、批量赛题评测、图片 ID 关联返回、问题拆解和幻觉检查。
+Multimodal Customer Service Agent 是一个面向产品说明书与电商售后场景的多模态 RAG（Retrieval-Augmented Generation）问答系统。项目将说明书文本和配图标记统一处理为可检索知识库，支持交互式客服问答、批量赛题评测、图片 ID 关联返回、问题拆解、幻觉检查、Agent Trace 与失败重试。
 
 > 当前仓库默认使用 FAISS 本地向量索引、`BAAI/bge-m3` 文本向量模型，以及 OpenAI 兼容接口的大语言模型。模型、向量库和检索策略均可在 `configs/config.yaml` 中调整。
 
@@ -303,4 +303,4 @@ retrieval:
 - 更详细的多模态处理说明见 `docs/multimodal_pipeline_guide.md`。该文档包含历史方案说明，若与当前配置不一致，以 `configs/config.yaml` 和 `src/vector_store.py` 为准。
 
 ## License
-本项目采用 **[MIT License](https://github.com/Jackohhhh/multimodal-RAG/blob/main/LICENSE)** 开源。
+本项目采用 **[MIT License](LICENSE)** 开源。
